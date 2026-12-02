@@ -1,0 +1,412 @@
+name: TodoApi CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/*'
+    paths:
+      - 'TodoApi/**'
+      - 'TodoApi.Tests/**'
+      - '.github/workflows/todo-api-ci-cd.yml'
+      - 'variables/**'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+      - 'feature/*'
+    paths:
+      - 'TodoApi/**'
+      - 'TodoApi.Tests/**'
+      - '.github/workflows/todo-api-ci-cd.yml'
+      - 'variables/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUILD_CONFIGURATION: Release
+  DOTNET_SDK_VERSION: 10.0.x
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build:
+    name: Build, test, and publish
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.draft == false
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+
+      - name: Restore dependencies
+        run: dotnet restore TodoApi.Tests/TodoApi.Tests.csproj
+
+      - name: Build solution
+        run: dotnet build TodoApi.Tests/TodoApi.Tests.csproj --configuration $BUILD_CONFIGURATION --no-restore
+
+      - name: Run automated tests
+        run: >-
+          dotnet test TodoApi.Tests/TodoApi.Tests.csproj
+          --configuration $BUILD_CONFIGURATION
+          --no-build
+          --results-directory TestResults
+          --logger "trx;LogFileName=test-results.trx"
+          --collect:"XPlat Code Coverage"
+
+      - name: Upload test results and coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/**
+          if-no-files-found: warn
+
+      - name: Publish Todo API
+        run: >-
+          dotnet publish TodoApi/TodoApi.csproj
+          --configuration $BUILD_CONFIGURATION
+          --no-build
+          -p:UseAppHost=false
+          --output "$RUNNER_TEMP/TodoApi"
+
+      - name: Create deployment package
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/TodoApi" && zip -qr "$GITHUB_WORKSPACE/TodoApi.zip" .)
+
+      - name: Upload Todo API package
+        uses: actions/upload-artifact@v4
+        with:
+          name: TodoApi
+          path: TodoApi.zip
+          if-no-files-found: error
+
+  deploy-development:
+    name: Development deployment
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: Development
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Load environment settings
+        run: yq -r '.variables | to_entries | .[] | .key + "=" + .value' variables/dev.yml >> "$GITHUB_ENV"
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Provision App Service
+        run: |
+          set -euo pipefail
+
+          az group create \
+            --name "$resourceGroupName" \
+            --location "$azureLocation"
+
+          az appservice plan create \
+            --name "$appServicePlanName" \
+            --resource-group "$resourceGroupName" \
+            --location "$azureLocation" \
+            --is-linux \
+            --sku "$appServicePlanSku"
+
+          az webapp create \
+            --name "$appServiceName" \
+            --resource-group "$resourceGroupName" \
+            --plan "$appServicePlanName" \
+            --runtime "$appServiceRuntime"
+
+          az webapp update \
+            --name "$appServiceName" \
+            --resource-group "$resourceGroupName" \
+            --https-only true
+
+          az webapp config set \
+            --name "$appServiceName" \
+            --resource-group "$resourceGroupName" \
+            --min-tls-version 1.2 \
+            --ftps-state Disabled
+
+      - name: Download Todo API package
+        uses: actions/download-artifact@v4
+        with:
+          name: TodoApi
+          path: package
+
+      - name: Deploy Todo API to App Service
+        run: |
+          set -euo pipefail
+
+          az webapp deploy \
+            --resource-group "$resourceGroupName" \
+            --name "$appServiceName" \
+            --type zip \
+            --src-path package/TodoApi.zip
+
+      - name: Smoke test Development API
+        run: |
+          set -euo pipefail
+
+          host=$(az webapp show \
+            --resource-group "$resourceGroupName" \
+            --name "$appServiceName" \
+            --query defaultHostName --output tsv)
+          if [ -z "$host" ]; then
+            echo "Could not determine the Development App Service hostname."
+            exit 1
+          fi
+
+          url="https://${host}/api/TodoItems"
+          for attempt in 1 2 3 4 5; do
+            status=$(curl --silent --show-error --output /dev/null \
+              --write-out '%{http_code}' --max-time 15 "$url") || status=000
+            if [ "$status" = "200" ]; then
+              echo "Development API smoke test passed."
+              exit 0
+            fi
+            echo "Smoke test attempt $attempt returned HTTP $status."
+            if [ "$attempt" -lt 5 ]; then sleep 10; fi
+          done
+
+          echo "Development API smoke test failed: $url"
+          exit 1
+  # temporary disable, test only in DEV environment
+  # deploy-qa:
+  #   name: QA deployment
+  #   needs: deploy-development
+  #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  #   runs-on: ubuntu-latest
+  #   environment: QA
+  #   permissions:
+  #     contents: read
+  #     id-token: write
+  #   steps:
+  #     - name: Check out code
+  #       uses: actions/checkout@v4
+
+  #     - name: Load environment settings
+  #       run: yq -r '.variables | to_entries | .[] | .key + "=" + .value' variables/qa.yml >> "$GITHUB_ENV"
+
+  #     - name: Sign in to Azure
+  #       uses: azure/login@v2
+  #       with:
+  #         client-id: ${{ secrets.AZURE_CLIENT_ID }}
+  #         tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+  #         subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  #     - name: Provision App Service
+  #       run: |
+  #         set -euo pipefail
+
+  #         az group create \
+  #           --name "$resourceGroupName" \
+  #           --location "$azureLocation"
+
+  #         az appservice plan create \
+  #           --name "$appServicePlanName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --location "$azureLocation" \
+  #           --is-linux \
+  #           --sku "$appServicePlanSku"
+
+  #         az webapp create \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --plan "$appServicePlanName" \
+  #           --runtime "$appServiceRuntime"
+
+  #         az webapp update \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --https-only true
+
+  #         az webapp config set \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --min-tls-version 1.2 \
+  #           --ftps-state Disabled
+
+  #     - name: Download Todo API package
+  #       uses: actions/download-artifact@v4
+  #       with:
+  #         name: TodoApi
+  #         path: package
+
+  #     - name: Deploy Todo API to App Service
+  #       run: |
+  #         set -euo pipefail
+
+  #         az webapp deploy \
+  #           --resource-group "$resourceGroupName" \
+  #           --name "$appServiceName" \
+  #           --type zip \
+  #           --src-path package/TodoApi.zip
+
+  # deploy-staging:
+  #   name: Staging deployment
+  #   needs: deploy-qa
+  #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  #   runs-on: ubuntu-latest
+  #   environment: Staging
+  #   permissions:
+  #     contents: read
+  #     id-token: write
+  #   steps:
+  #     - name: Check out code
+  #       uses: actions/checkout@v4
+
+  #     - name: Load environment settings
+  #       run: yq -r '.variables | to_entries | .[] | .key + "=" + .value' variables/staging.yml >> "$GITHUB_ENV"
+
+  #     - name: Sign in to Azure
+  #       uses: azure/login@v2
+  #       with:
+  #         client-id: ${{ secrets.AZURE_CLIENT_ID }}
+  #         tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+  #         subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  #     - name: Provision App Service
+  #       run: |
+  #         set -euo pipefail
+
+  #         az group create \
+  #           --name "$resourceGroupName" \
+  #           --location "$azureLocation"
+
+  #         az appservice plan create \
+  #           --name "$appServicePlanName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --location "$azureLocation" \
+  #           --is-linux \
+  #           --sku "$appServicePlanSku"
+
+  #         az webapp create \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --plan "$appServicePlanName" \
+  #           --runtime "$appServiceRuntime"
+
+  #         az webapp update \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --https-only true
+
+  #         az webapp config set \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --min-tls-version 1.2 \
+  #           --ftps-state Disabled
+
+  #     - name: Download Todo API package
+  #       uses: actions/download-artifact@v4
+  #       with:
+  #         name: TodoApi
+  #         path: package
+
+  #     - name: Deploy Todo API to App Service
+  #       run: |
+  #         set -euo pipefail
+
+  #         az webapp deploy \
+  #           --resource-group "$resourceGroupName" \
+  #           --name "$appServiceName" \
+  #           --type zip \
+  #           --src-path package/TodoApi.zip
+
+  # deploy-production:
+  #   name: Production deployment
+  #   needs: deploy-staging
+  #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  #   runs-on: ubuntu-latest
+  #   environment: Production
+  #   permissions:
+  #     contents: read
+  #     id-token: write
+  #   steps:
+  #     - name: Check out code
+  #       uses: actions/checkout@v4
+
+  #     - name: Load environment settings
+  #       run: yq -r '.variables | to_entries | .[] | .key + "=" + .value' variables/production.yml >> "$GITHUB_ENV"
+
+  #     - name: Sign in to Azure
+  #       uses: azure/login@v2
+  #       with:
+  #         client-id: ${{ secrets.AZURE_CLIENT_ID }}
+  #         tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+  #         subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  #     - name: Verify existing production rollback slot
+  #       run: |
+  #         set -euo pipefail
+
+  #         az webapp show \
+  #           --name "$appServiceName" \
+  #           --resource-group "$resourceGroupName" \
+  #           --slot "$productionSlotName" \
+  #           --output none
+
+  #     - name: Download Todo API package
+  #       uses: actions/download-artifact@v4
+  #       with:
+  #         name: TodoApi
+  #         path: package
+
+  #     - name: Deploy Todo API to production rollback slot
+  #       run: |
+  #         set -euo pipefail
+
+  #         az webapp deploy \
+  #           --resource-group "$resourceGroupName" \
+  #           --name "$appServiceName" \
+  #           --slot "$productionSlotName" \
+  #           --type zip \
+  #           --src-path package/TodoApi.zip
+
+  #     - name: Smoke test production rollback slot
+  #       run: |
+  #         set -euo pipefail
+
+  #         host=$(az webapp show \
+  #           --resource-group "$resourceGroupName" \
+  #           --name "$appServiceName" \
+  #           --slot "$productionSlotName" \
+  #           --query defaultHostName --output tsv)
+  #         if [ -z "$host" ]; then
+  #           echo "Could not determine the deployment slot hostname."
+  #           exit 1
+  #         fi
+
+  #         url="https://${host}/api/TodoItems"
+  #         for attempt in 1 2 3 4 5; do
+  #           status=$(curl --silent --show-error --output /dev/null \
+  #             --write-out '%{http_code}' --max-time 15 "$url") || status=000
+  #           if [ "$status" = "200" ]; then
+  #             echo "Deployment slot smoke test passed: $url"
+  #             exit 0
+  #           fi
+  #           echo "Smoke test attempt $attempt returned HTTP $status."
+  #           if [ "$attempt" -lt 5 ]; then sleep 10; fi
+  #         done
+
+  #         echo "Deployment slot smoke test failed: $url"
+  #         exit 1
