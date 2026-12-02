@@ -124,13 +124,19 @@ Azure SQL Database and networking resources incur charges.
 
    After the workflow is on the default branch, open **Actions > Development
    SQL infrastructure > Run workflow** and select `main`. Supply the existing
-   resource group, a globally unique SQL server name, a database name, and an
-   existing Entra administrator's login and object ID. Select `preview` first
-   and inspect the Azure what-if output. Run it again with the same inputs and
-   select `deploy` to apply the template. A deployment also prints a what-if
+   resource group, an Azure SQL region (for example `westus3`), a globally
+   unique SQL server name, a database name, and an existing Entra administrator's
+   login and object ID. The region can differ from the resource group's location;
+   consider data residency, latency, and cost when choosing it. Select `preview`
+   first and inspect the Azure what-if output. A successful preview does not
+   guarantee that Azure will allow resource creation in that region. Run it again
+   with the same inputs and select `deploy` to apply the template. A deployment also prints a what-if
    result, but does not pause between that preview and applying changes. Each
    run uses the template and inputs selected for that run; review the template
-   and what-if output again before reapplying to existing resources.
+   and what-if output again before reapplying to existing resources. An existing
+   SQL server cannot be moved to another region by changing this input; inspect
+   any resource left by a failed deployment before retrying with a different
+   region or server name.
 
    Alternatively, sign in with `az login`, select the target subscription, and
    run the following command from the repository root:
@@ -141,11 +147,14 @@ Azure SQL Database and networking resources incur charges.
      --template-file .\infrastructure\development-sql.bicep `
      --parameters sqlServerName="<unique-sql-server-name>" `
                   databaseName="<development-database-name>" `
+                  location="<azure-region>" `
                   administratorLogin="<entra-admin-display-name>" `
                   administratorObjectId="<entra-admin-object-id>"
    ```
 
-   The signed-in tenant is used by default. `administratorObjectId` is the Entra
+   The signed-in tenant is used by default. If `location` is omitted from the
+   CLI command, the template uses the resource group's location.
+   `administratorObjectId` is the Entra
    object ID, not an application client ID. Provisioning needs appropriate Azure
    permissions, including permission to configure the Entra administrator.
    The template's `firewallRules` parameter can also be used for explicit IP

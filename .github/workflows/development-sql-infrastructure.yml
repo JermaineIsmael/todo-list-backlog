@@ -1,4 +1,4 @@
-name: Development SQL infrastructure
+name: Deploy SQL infra
 
 on:
   workflow_dispatch:
@@ -15,6 +15,10 @@ on:
         description: Existing Azure resource group for the SQL resources
         type: string
         default: rg-devops-upskilling-2026
+        required: true
+      location:
+        description: Azure region for the SQL server and database, for example westus3
+        type: string
         required: true
       sql_server_name:
         description: Globally unique Azure SQL logical server name
@@ -52,6 +56,7 @@ jobs:
     env:
       OPERATION: ${{ inputs.operation }}
       RESOURCE_GROUP: ${{ inputs.resource_group }}
+      SQL_LOCATION: ${{ inputs.location }}
       SQL_SERVER_NAME: ${{ inputs.sql_server_name }}
       DATABASE_NAME: ${{ inputs.database_name }}
       ADMINISTRATOR_LOGIN: ${{ inputs.administrator_login }}
@@ -66,7 +71,7 @@ jobs:
       - name: Validate inputs
         run: |
           set -euo pipefail
-          for name in RESOURCE_GROUP SQL_SERVER_NAME DATABASE_NAME ADMINISTRATOR_LOGIN ADMINISTRATOR_OBJECT_ID; do
+          for name in RESOURCE_GROUP SQL_LOCATION SQL_SERVER_NAME DATABASE_NAME ADMINISTRATOR_LOGIN ADMINISTRATOR_OBJECT_ID; do
             value="${!name}"
             if [[ -z "${value//[[:space:]]/}" ]]; then
               echo "$name must not be empty."
@@ -98,6 +103,7 @@ jobs:
             --parameters \
               "sqlServerName=$SQL_SERVER_NAME" \
               "databaseName=$DATABASE_NAME" \
+              "location=$SQL_LOCATION" \
               "administratorLogin=$ADMINISTRATOR_LOGIN" \
               "administratorObjectId=$ADMINISTRATOR_OBJECT_ID"
 
@@ -113,5 +119,6 @@ jobs:
             --parameters \
               "sqlServerName=$SQL_SERVER_NAME" \
               "databaseName=$DATABASE_NAME" \
+              "location=$SQL_LOCATION" \
               "administratorLogin=$ADMINISTRATOR_LOGIN" \
               "administratorObjectId=$ADMINISTRATOR_OBJECT_ID"
