@@ -1,0 +1,15 @@
+# Build output
+**/[Bb]in/
+**/[Oo]bj/
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Test and build logs
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+*.log

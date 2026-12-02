@@ -1,0 +1,4 @@
+variables:
+  resourceGroupName: 'rg-devops-upskilling-2026'
+  appServiceName: 'as-devops-upskilling-production'
+  productionSlotName: rollback
