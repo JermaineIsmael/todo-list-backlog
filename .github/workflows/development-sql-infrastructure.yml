@@ -1,0 +1,117 @@
+name: Development SQL infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Preview changes or deploy the Bicep template
+        type: choice
+        options:
+          - preview
+          - deploy
+        default: preview
+        required: true
+      resource_group:
+        description: Existing Azure resource group for the SQL resources
+        type: string
+        default: rg-devops-upskilling-2026
+        required: true
+      sql_server_name:
+        description: Globally unique Azure SQL logical server name
+        type: string
+        required: true
+      database_name:
+        description: Development database name
+        type: string
+        default: TodoDbDev
+        required: true
+      administrator_login:
+        description: Microsoft Entra administrator user principal name or group display name
+        type: string
+        required: true
+      administrator_object_id:
+        description: Microsoft Entra administrator user or group object ID
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: development-sql-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Preview or deploy Development SQL
+    runs-on: ubuntu-latest
+    environment: Development-Infrastructure
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OPERATION: ${{ inputs.operation }}
+      RESOURCE_GROUP: ${{ inputs.resource_group }}
+      SQL_SERVER_NAME: ${{ inputs.sql_server_name }}
+      DATABASE_NAME: ${{ inputs.database_name }}
+      ADMINISTRATOR_LOGIN: ${{ inputs.administrator_login }}
+      ADMINISTRATOR_OBJECT_ID: ${{ inputs.administrator_object_id }}
+    steps:
+      - name: Require main branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Run this workflow from main."
+          exit 1
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          for name in RESOURCE_GROUP SQL_SERVER_NAME DATABASE_NAME ADMINISTRATOR_LOGIN ADMINISTRATOR_OBJECT_ID; do
+            value="${!name}"
+            if [[ -z "${value//[[:space:]]/}" ]]; then
+              echo "$name must not be empty."
+              exit 1
+            fi
+          done
+          if [[ "$OPERATION" != "preview" && "$OPERATION" != "deploy" ]]; then
+            echo "Operation must be preview or deploy."
+            exit 1
+          fi
+
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Preview infrastructure changes
+        run: |
+          set -euo pipefail
+          az deployment group what-if \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infrastructure/development-sql.bicep \
+            --mode Incremental \
+            --parameters \
+              "sqlServerName=$SQL_SERVER_NAME" \
+              "databaseName=$DATABASE_NAME" \
+              "administratorLogin=$ADMINISTRATOR_LOGIN" \
+              "administratorObjectId=$ADMINISTRATOR_OBJECT_ID"
+
+      - name: Deploy infrastructure
+        if: inputs.operation == 'deploy'
+        run: |
+          set -euo pipefail
+          az deployment group create \
+            --name "development-sql-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infrastructure/development-sql.bicep \
+            --mode Incremental \
+            --parameters \
+              "sqlServerName=$SQL_SERVER_NAME" \
+              "databaseName=$DATABASE_NAME" \
+              "administratorLogin=$ADMINISTRATOR_LOGIN" \
+              "administratorObjectId=$ADMINISTRATOR_OBJECT_ID"

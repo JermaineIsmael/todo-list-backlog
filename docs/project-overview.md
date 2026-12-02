@@ -9,7 +9,7 @@ Todo API is an ASP.NET Core Web API for creating, viewing, updating, and deletin
 - .NET 10
 - ASP.NET Core controllers
 - Entity Framework Core
-- Entity Framework Core InMemory provider
+- Entity Framework Core InMemory and SQL Server providers
 - Swagger UI in the Development environment
 
 ## Data model
@@ -24,7 +24,9 @@ Each todo item has the following fields:
 
 ## Storage and limitations
 
-The application configures an in-memory database named `TodoList`. It is intended for development and demonstrations: data is not persisted across application restarts, and this configuration is not a durable production data store.
+The application defaults to an in-memory database named `TodoList` for local
+development; data is lost on restart. The Development App Service can instead
+use Azure SQL Database, as described in [Local Development](development.md).
 
 The API currently has no authentication or authorization policies. Do not expose it to untrusted clients without first adding appropriate access controls and validating the deployment configuration.
 

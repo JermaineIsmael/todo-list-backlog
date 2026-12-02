@@ -71,6 +71,24 @@ jobs:
           path: TestResults/**
           if-no-files-found: warn
 
+      - name: Generate database migration script
+        env:
+          Storage__Provider: SqlServer
+          ConnectionStrings__TodoDb: "Server=localhost;Database=TodoDb"
+        run: |
+          set -euo pipefail
+          dotnet tool install dotnet-ef --version 10.0.14 --tool-path "$RUNNER_TEMP/ef"
+          "$RUNNER_TEMP/ef/dotnet-ef" migrations script --idempotent \
+            --project TodoApi/TodoApi.csproj --configuration "$BUILD_CONFIGURATION" --no-build \
+            --output "$RUNNER_TEMP/migration.sql"
+
+      - name: Upload database migration script
+        uses: actions/upload-artifact@v4
+        with:
+          name: development-migration-sql
+          path: ${{ runner.temp }}/migration.sql
+          if-no-files-found: error
+
       - name: Publish Todo API
         run: >-
           dotnet publish TodoApi/TodoApi.csproj
@@ -91,9 +109,56 @@ jobs:
           path: TodoApi.zip
           if-no-files-found: error
 
+  migrate-development:
+    name: Apply Development database migration
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: Development-Migrations
+    concurrency:
+      group: development-database-migration
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sql-server-name: ${{ steps.database-settings.outputs.sql-server-name }}
+      sql-database-name: ${{ steps.database-settings.outputs.sql-database-name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: development-migration-sql
+          path: migration
+
+      - name: Validate database settings
+        id: database-settings
+        env:
+          SQL_SERVER_NAME: ${{ vars.SQL_SERVER_NAME }}
+          SQL_DATABASE_NAME: ${{ vars.SQL_DATABASE_NAME }}
+        run: |
+          set -euo pipefail
+          : "${SQL_SERVER_NAME:?Set SQL_SERVER_NAME in the Development-Migrations environment}"
+          : "${SQL_DATABASE_NAME:?Set SQL_DATABASE_NAME in the Development-Migrations environment}"
+          echo "sql-server-name=$SQL_SERVER_NAME" >> "$GITHUB_OUTPUT"
+          echo "sql-database-name=$SQL_DATABASE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Apply migration script
+        uses: azure/sql-action@v2.3
+        with:
+          connection-string: Server=${{ vars.SQL_SERVER_NAME }}.database.windows.net;Initial Catalog=${{ vars.SQL_DATABASE_NAME }};Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;
+          path: migration/migration.sql
+          arguments: -b
+
   deploy-development:
     name: Development deployment
-    needs: build
+    needs: migrate-development
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: Development
@@ -113,6 +178,25 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate Development database settings
+        env:
+          SQL_SERVER_NAME: ${{ vars.SQL_SERVER_NAME }}
+          SQL_DATABASE_NAME: ${{ vars.SQL_DATABASE_NAME }}
+          APP_IDENTITY_RESOURCE_ID: ${{ vars.APP_IDENTITY_RESOURCE_ID }}
+          APP_IDENTITY_CLIENT_ID: ${{ vars.APP_IDENTITY_CLIENT_ID }}
+          MIGRATED_SQL_SERVER_NAME: ${{ needs.migrate-development.outputs.sql-server-name }}
+          MIGRATED_SQL_DATABASE_NAME: ${{ needs.migrate-development.outputs.sql-database-name }}
+        run: |
+          set -euo pipefail
+          : "${SQL_SERVER_NAME:?Set SQL_SERVER_NAME in the Development environment}"
+          : "${SQL_DATABASE_NAME:?Set SQL_DATABASE_NAME in the Development environment}"
+          : "${APP_IDENTITY_RESOURCE_ID:?Set APP_IDENTITY_RESOURCE_ID in the Development environment}"
+          : "${APP_IDENTITY_CLIENT_ID:?Set APP_IDENTITY_CLIENT_ID in the Development environment}"
+          if [ "$SQL_SERVER_NAME" != "$MIGRATED_SQL_SERVER_NAME" ] || [ "$SQL_DATABASE_NAME" != "$MIGRATED_SQL_DATABASE_NAME" ]; then
+            echo "Development database settings do not match the database that was migrated."
+            exit 1
+          fi
 
       - name: Provision App Service
         run: |
@@ -145,6 +229,23 @@ jobs:
             --resource-group "$resourceGroupName" \
             --min-tls-version 1.2 \
             --ftps-state Disabled
+
+      - name: Configure Development database access
+        env:
+          SQL_SERVER_NAME: ${{ vars.SQL_SERVER_NAME }}
+          SQL_DATABASE_NAME: ${{ vars.SQL_DATABASE_NAME }}
+          APP_IDENTITY_RESOURCE_ID: ${{ vars.APP_IDENTITY_RESOURCE_ID }}
+          APP_IDENTITY_CLIENT_ID: ${{ vars.APP_IDENTITY_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          az webapp identity assign \
+            --name "$appServiceName" --resource-group "$resourceGroupName" \
+            --identities "$APP_IDENTITY_RESOURCE_ID" --output none
+          connection_string="Server=tcp:${SQL_SERVER_NAME}.database.windows.net,1433;Database=${SQL_DATABASE_NAME};Authentication=Active Directory Managed Identity;User Id=${APP_IDENTITY_CLIENT_ID};Encrypt=True;TrustServerCertificate=False;"
+          az webapp config appsettings set \
+            --name "$appServiceName" --resource-group "$resourceGroupName" \
+            --settings "Storage__Provider=SqlServer" "ConnectionStrings__TodoDb=$connection_string" \
+            --output none
 
       - name: Download Todo API package
         uses: actions/download-artifact@v4

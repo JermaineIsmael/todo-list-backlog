@@ -33,7 +33,6 @@ The test creates an Entity Framework Core InMemory database with a unique name
 for each run and disposes its context afterward. It does not need the API to be
 running or a separately configured database.
 
-This is a controller unit test: it invokes the controller method directly.
-It does not verify HTTP routing, middleware, or the behavior of the other
-controller actions. Add tests in `TodoApi.Tests` as additional behaviors are
-implemented or changed.
+`TodoDatabaseConfigurationTests` also verifies provider selection and rejects
+missing or invalid configuration. These unit tests do not connect to SQL Server
+or verify migrations, HTTP routing, middleware, or the other controller actions.

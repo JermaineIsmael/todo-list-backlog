@@ -24,7 +24,7 @@ The console output displays the local HTTP and HTTPS addresses. In the Developme
 
 ## Verify the API
 
-Use Swagger UI or send a request to `GET /api/TodoItems`. The in-memory database starts empty, so the response is initially an empty array. Create todo items with `POST /api/TodoItems`; the stored data is cleared when the application process ends.
+Use Swagger UI or send a request to `GET /api/TodoItems`. By default, the local in-memory database starts empty, so the response is initially an empty array. Create todo items with `POST /api/TodoItems`; local data is cleared when the application process ends.
 
 ## Run the unit tests
 
@@ -33,7 +33,11 @@ details about the test setup.
 
 ## Configuration notes
 
-- The application uses the `TodoList` Entity Framework Core InMemory database.
+- `Storage:Provider` selects `InMemory` or `SqlServer`. The default is the
+  `TodoList` in-memory database. SQL Server requires the `TodoDb` connection
+  string and fails at startup if it is missing. The Development App Service
+  deployment configures SQL Server explicitly; other environments retain their
+  existing configuration until they are set up separately.
 - Swagger is enabled locally in the `Development` environment. To enable it in the
   deployed development app without changing the environment, add an App Service
   application setting named `EnableSwagger` with the value `true`. The default
@@ -49,7 +53,9 @@ and publishes the API. It runs on pushes and pull requests that change `TodoApi/
 `TodoApi.Tests/`, `variables/`, or the workflow file. Draft pull requests are skipped
 until they are marked ready for review.
 
-Deployment jobs run only for pushes to `main`, in this order:
+Deployment jobs run only for pushes to `main`. Currently only Development is
+enabled in the workflow; QA, Staging, and Production are commented out.
+When enabled, their intended order is:
 
 | Job | GitHub environment | Template | App Service |
 | --- | --- | --- | --- |
@@ -75,15 +81,144 @@ Microsoft Entra application or managed identity used for deployment:
 - `AZURE_TENANT_ID`
 - `AZURE_SUBSCRIPTION_ID`
 
-Add a federated credential to the Entra application for each environment, using the
-subject `repo:JermaineIsmael/todo-list-backlog:environment:<name>`. The workflow
-authenticates with OpenID Connect, so no client secret is stored in GitHub.
+Add a federated credential to the Entra application or managed identity for each
+environment. Copy the exact `subject claim` from that environment's Azure login
+step: its format can include immutable repository and owner IDs. Use issuer
+`https://token.actions.githubusercontent.com` and audience `api://AzureADTokenExchange`.
+All three values must match the token. The workflow authenticates with OpenID
+Connect, so no client secret is stored in GitHub.
 
 The identity needs permission to create resources in `rg-devops-upskilling-2026`
 for the Development, QA, and Staging jobs, and permission to read and deploy to the
 web apps and the Production slot. Configure required reviewers on the `Production`
 environment, and restrict deployment branches to `main` for the deployment
 environments.
+
+### Development Azure SQL setup
+
+The Development deployment uses Azure SQL Database with a user-assigned managed
+identity. The API remains publicly accessible and has no authentication: **anyone
+who can reach it can read, create, update, and delete persisted todo items.**
+Use only disposable demo data; add access controls before using sensitive data.
+Azure SQL Database and networking resources incur charges.
+
+1. **Provision the database separately.** Use the manually triggered
+   [Development SQL infrastructure workflow](../.github/workflows/development-sql-infrastructure.yml)
+   or deploy [development-sql.bicep](../infrastructure/development-sql.bicep)
+   with Azure CLI. The template creates an Entra-only SQL server and a Basic
+   database, with public networking enabled and no firewall rules by default.
+   The resource group must already exist.
+
+   For the GitHub workflow, first create a `Development-Infrastructure`
+   environment in **Settings > Environments**. Add the `AZURE_CLIENT_ID`,
+   `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` environment secrets. Use a
+   user-assigned managed identity with permissions to deploy resources and
+   configure the SQL server's Entra administrator in the target resource group.
+   Add an OIDC federated credential to that identity for the exact
+   `Development-Infrastructure` environment subject, issuer
+   `https://token.actions.githubusercontent.com`, and audience
+   `api://AzureADTokenExchange`. The subject format can include immutable owner
+   and repository IDs; verify the exact subject in the Azure login log.
+   Configure required reviewers and restrict deployment branches to `main`;
+   check that these protection rules are available for your repository.
+
+   After the workflow is on the default branch, open **Actions > Development
+   SQL infrastructure > Run workflow** and select `main`. Supply the existing
+   resource group, a globally unique SQL server name, a database name, and an
+   existing Entra administrator's login and object ID. Select `preview` first
+   and inspect the Azure what-if output. Run it again with the same inputs and
+   select `deploy` to apply the template. A deployment also prints a what-if
+   result, but does not pause between that preview and applying changes. Each
+   run uses the template and inputs selected for that run; review the template
+   and what-if output again before reapplying to existing resources.
+
+   Alternatively, sign in with `az login`, select the target subscription, and
+   run the following command from the repository root:
+
+   ```powershell
+   az deployment group create `
+     --resource-group "<sql-resource-group>" `
+     --template-file .\infrastructure\development-sql.bicep `
+     --parameters sqlServerName="<unique-sql-server-name>" `
+                  databaseName="<development-database-name>" `
+                  administratorLogin="<entra-admin-display-name>" `
+                  administratorObjectId="<entra-admin-object-id>"
+   ```
+
+   The signed-in tenant is used by default. `administratorObjectId` is the Entra
+   object ID, not an application client ID. Provisioning needs appropriate Azure
+   permissions, including permission to configure the Entra administrator.
+   The template's `firewallRules` parameter can also be used for explicit IP
+   ranges; never add the `0.0.0.0` Azure-services-wide rule.
+
+2. **Configure network access.** Add individual SQL server firewall rules for
+   the Development App Service's possible outbound IP addresses and the IP
+   address of the administrator's workstation. Use the portal or
+   `az sql server firewall-rule create`. To list the App Service addresses:
+
+   ```powershell
+   az webapp show --resource-group "rg-devops-upskilling-2026" `
+     --name "as-devops-upskilling-dev" --query possibleOutboundIpAddresses -o tsv
+   ```
+
+   The App Service must already exist for this command. Its outbound addresses
+   can change, so review the rules after changes. If SQL redirect connectivity is
+   used, the network must permit the required outbound ports as well as 1433.
+   The migration action temporarily adds a rule for the GitHub-hosted runner;
+   verify it is removed after the run, especially if a run is cancelled.
+
+3. **Create the SQL user.** Connect to the new database as the configured Entra
+   administrator using a SQL client supporting Entra authentication. Replace the
+   placeholder below with the exact display name of the user-assigned managed
+   identity used by both the app and GitHub Actions:
+
+   ```sql
+   CREATE USER [<managed-identity-name>] FROM EXTERNAL PROVIDER;
+   ALTER ROLE db_datareader ADD MEMBER [<managed-identity-name>];
+   ALTER ROLE db_datawriter ADD MEMBER [<managed-identity-name>];
+   ALTER ROLE db_ddladmin ADD MEMBER [<managed-identity-name>];
+   ```
+
+   Entra identity resolution may require directory permissions; see Azure SQL's
+   guidance for creating Entra users. Because the same identity is used for
+   deployment and runtime, the app also has schema-change permissions. This is
+   a temporary demo trade-off; use separate identities to limit runtime access.
+   Existing in-memory todo items are not migrated.
+
+4. **Configure GitHub.** In **Settings > Environments > Development**, add
+   environment variables `SQL_SERVER_NAME`, `SQL_DATABASE_NAME`,
+   `APP_IDENTITY_RESOURCE_ID`, and `APP_IDENTITY_CLIENT_ID`. The last two refer
+   to the user-assigned identity attached to the App Service; its resource ID and
+   client ID can be obtained with `az identity show`. The deployment identity
+   needs permission to assign that identity to the App Service.
+
+   Create a separate `Development-Migrations` environment with required
+   reviewers and a `main` branch restriction. Set its `SQL_SERVER_NAME` and
+   `SQL_DATABASE_NAME` variables to the same values. Add the same three Azure
+   identity secrets listed above, and add another federated credential on the
+   identity for this environment's exact OIDC subject. Required reviewers and
+   other protection rules depend on your GitHub plan and repository visibility;
+   verify the approval rule is available and active before proceeding.
+
+   The GitHub identity also needs permission to create and remove SQL server
+   firewall rules, such as an appropriately scoped `SQL Security Manager` role.
+   This Azure role is separate from the SQL database roles in step 3.
+
+5. **Apply the initial migration and deploy.** A push to `main` runs
+   [the CI/CD workflow](../.github/workflows/todo-api-ci-cd.yml). Its build
+   job publishes the idempotent SQL script as the `development-migration-sql`
+   artifact. Inspect it, then approve the protected `Development-Migrations`
+   job. The Development app deployment runs only after the migration succeeds
+   and checks that both environments point to the same database. Verify its
+   smoke test passes. If the run starts before setup is complete, finish setup
+   and rerun the failed jobs.
+
+For future model changes, create an EF Core SQL Server migration with
+`Storage__Provider=SqlServer` and a `ConnectionStrings__TodoDb` value set in
+the shell and commit the generated migration. The approved migration job runs
+before the Development deployment on `main`. The generated
+script uses migration history; it does not automatically undo changes. Plan
+backups and rollback separately.
 
 ## Production deployment slot
 
