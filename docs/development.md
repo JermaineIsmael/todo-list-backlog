@@ -229,6 +229,37 @@ before the Development deployment on `main`. The generated
 script uses migration history; it does not automatically undo changes. Plan
 backups and rollback separately.
 
+### Development integration resources
+
+The manually triggered
+[Deploy Development resources workflow](../.github/workflows/development-resources-infrastructure.yml)
+provisions a Storage account (Standard LRS), Data Factory (Git integration off),
+API Management (Developer tier), Service Bus namespace (Basic) with queues, and a
+Logic App (Consumption) into the existing `rg-devops-upskilling-2026` group. The
+entry point is [development-resources.bicep](../infrastructure/development-resources.bicep)
+with modules under `infrastructure/modules/`. Resource names use a suffix derived
+from the resource group ID.
+
+- Create the `APIM_PUBLISHER_EMAIL` variable in the `Development-Infrastructure`
+  environment. The workflow fails before deploying if it is empty and API Management
+  is selected.
+- Choose resources with the checkboxes (`deploy_storage`, `deploy_data_factory`,
+  `deploy_api_management`, `deploy_service_bus`, `deploy_logic_app`). All are selected
+  by default. Uncheck the others, for example to deploy only Service Bus. At least one
+  must be selected. The queue list applies only when Service Bus is selected.
+- Run with `preview` first to review the what-if output. `deploy` applies the
+  same template.
+- Deployments use Incremental mode. Unchecking a resource skips it but does not delete
+  it if it already exists. Remove deselected resources manually in the portal if needed.
+- The App Service identity `mi-devops-upskilling` receives a built-in role on each
+  resource. The roles are Contributor-level (Data Factory Contributor, API
+  Management Service Contributor, Logic App Contributor) and Storage Blob Data
+  Contributor, Service Bus Data Sender and Receiver. Narrow them if the app only needs
+  part of each resource.
+- API Management Developer tier has no SLA and can take 30–45 minutes to deploy.
+  The job timeout is 90 minutes. Developer tier is for non-production use.
+- The Logic App contains only a placeholder HTTP trigger and no actions yet.
+
 ## Production deployment slot
 
 The `deploy-production` job in [the workflow](../.github/workflows/todo-api-ci-cd.yml)

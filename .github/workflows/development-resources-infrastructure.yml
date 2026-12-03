@@ -1,0 +1,199 @@
+name: Deploy Development resources
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Preview changes or deploy the Bicep template
+        type: choice
+        options:
+          - preview
+          - deploy
+        default: preview
+        required: true
+      resource_group:
+        description: Existing Azure resource group for the Development resources
+        type: string
+        default: rg-devops-upskilling-2026
+        required: true
+      location:
+        description: Azure region for the resources, for example westus3
+        type: string
+        default: westus3
+        required: true
+      app_identity_name:
+        description: Name of the user-assigned managed identity used by the App Service
+        type: string
+        default: mi-devops-upskilling
+        required: true
+      apim_publisher_name:
+        description: Publisher (organization) name shown by API Management
+        type: string
+        default: JermaineIsmael
+        required: true
+      deploy_storage:
+        description: Deploy the Storage account
+        type: boolean
+        default: true
+      deploy_data_factory:
+        description: Deploy the Data Factory
+        type: boolean
+        default: true
+      deploy_api_management:
+        description: Deploy the API Management instance (Developer tier, about 30-45 minutes)
+        type: boolean
+        default: true
+      deploy_service_bus:
+        description: Deploy the Service Bus namespace and queues
+        type: boolean
+        default: true
+      deploy_logic_app:
+        description: Deploy the Logic App
+        type: boolean
+        default: true
+      service_bus_queues:
+        description: Comma-separated Service Bus queue names to create (used when Service Bus is selected)
+        type: string
+        default: todo-created
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: development-resources-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Preview or deploy Development resources
+    runs-on: ubuntu-latest
+    # API Management Developer tier can take 30-45 minutes to deploy.
+    timeout-minutes: 90
+    environment: Development-Infrastructure
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OPERATION: ${{ inputs.operation }}
+      RESOURCE_GROUP: ${{ inputs.resource_group }}
+      RESOURCE_LOCATION: ${{ inputs.location }}
+      APP_IDENTITY_NAME: ${{ inputs.app_identity_name }}
+      APIM_PUBLISHER_NAME: ${{ inputs.apim_publisher_name }}
+      APIM_PUBLISHER_EMAIL: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      SERVICE_BUS_QUEUES: ${{ inputs.service_bus_queues }}
+      DEPLOY_STORAGE: ${{ inputs.deploy_storage }}
+      DEPLOY_DATA_FACTORY: ${{ inputs.deploy_data_factory }}
+      DEPLOY_API_MANAGEMENT: ${{ inputs.deploy_api_management }}
+      DEPLOY_SERVICE_BUS: ${{ inputs.deploy_service_bus }}
+      DEPLOY_LOGIC_APP: ${{ inputs.deploy_logic_app }}
+    steps:
+      - name: Require main branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Run this workflow from main."
+          exit 1
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          for name in OPERATION RESOURCE_GROUP RESOURCE_LOCATION APP_IDENTITY_NAME APIM_PUBLISHER_NAME; do
+            value="${!name}"
+            if [[ -z "${value//[[:space:]]/}" ]]; then
+              echo "$name must not be empty."
+              exit 1
+            fi
+          done
+          if [[ "$OPERATION" != "preview" && "$OPERATION" != "deploy" ]]; then
+            echo "Operation must be preview or deploy."
+            exit 1
+          fi
+          selected=0
+          for name in DEPLOY_STORAGE DEPLOY_DATA_FACTORY DEPLOY_API_MANAGEMENT DEPLOY_SERVICE_BUS DEPLOY_LOGIC_APP; do
+            value="${!name}"
+            if [[ "$value" != "true" && "$value" != "false" ]]; then
+              echo "$name must be true or false."
+              exit 1
+            fi
+            if [[ "$value" == "true" ]]; then
+              selected=$((selected + 1))
+            fi
+          done
+          if [[ "$selected" -eq 0 ]]; then
+            echo "Select at least one resource to $OPERATION."
+            exit 1
+          fi
+          if [[ "$DEPLOY_API_MANAGEMENT" == "true" && -z "${APIM_PUBLISHER_EMAIL//[[:space:]]/}" ]]; then
+            echo "APIM_PUBLISHER_EMAIL must be set in the Development-Infrastructure environment to deploy API Management."
+            exit 1
+          fi
+          if [[ "$DEPLOY_SERVICE_BUS" == "true" && -z "${SERVICE_BUS_QUEUES//[[:space:]]/}" ]]; then
+            echo "service_bus_queues must not be empty when Service Bus is selected."
+            exit 1
+          fi
+
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve app identity principal ID and queue list
+        run: |
+          set -euo pipefail
+          principal_id=$(az identity show \
+            --name "$APP_IDENTITY_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query principalId -o tsv)
+          if [[ -z "$principal_id" ]]; then
+            echo "Could not resolve principal ID for managed identity $APP_IDENTITY_NAME."
+            exit 1
+          fi
+          queues_json=$(jq -cn --arg queues "$SERVICE_BUS_QUEUES" \
+            '$queues | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          echo "APP_IDENTITY_PRINCIPAL_ID=$principal_id" >> "$GITHUB_ENV"
+          echo "QUEUES_JSON=$queues_json" >> "$GITHUB_ENV"
+
+      - name: Preview infrastructure changes
+        run: |
+          set -euo pipefail
+          az deployment group what-if \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infrastructure/development-resources.bicep \
+            --mode Incremental \
+            --parameters \
+              "location=$RESOURCE_LOCATION" \
+              "appIdentityPrincipalId=$APP_IDENTITY_PRINCIPAL_ID" \
+              "apimPublisherEmail=$APIM_PUBLISHER_EMAIL" \
+              "apimPublisherName=$APIM_PUBLISHER_NAME" \
+              "serviceBusQueueNames=$QUEUES_JSON" \
+              "deployStorage=$DEPLOY_STORAGE" \
+              "deployDataFactory=$DEPLOY_DATA_FACTORY" \
+              "deployApiManagement=$DEPLOY_API_MANAGEMENT" \
+              "deployServiceBus=$DEPLOY_SERVICE_BUS" \
+              "deployLogicApp=$DEPLOY_LOGIC_APP"
+
+      - name: Deploy infrastructure
+        if: inputs.operation == 'deploy'
+        run: |
+          set -euo pipefail
+          az deployment group create \
+            --name "development-resources-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infrastructure/development-resources.bicep \
+            --mode Incremental \
+            --parameters \
+              "location=$RESOURCE_LOCATION" \
+              "appIdentityPrincipalId=$APP_IDENTITY_PRINCIPAL_ID" \
+              "apimPublisherEmail=$APIM_PUBLISHER_EMAIL" \
+              "apimPublisherName=$APIM_PUBLISHER_NAME" \
+              "serviceBusQueueNames=$QUEUES_JSON" \
+              "deployStorage=$DEPLOY_STORAGE" \
+              "deployDataFactory=$DEPLOY_DATA_FACTORY" \
+              "deployApiManagement=$DEPLOY_API_MANAGEMENT" \
+              "deployServiceBus=$DEPLOY_SERVICE_BUS" \
+              "deployLogicApp=$DEPLOY_LOGIC_APP"
