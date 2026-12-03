@@ -103,6 +103,8 @@ namespace TodoApi.Controllers
         [HttpPost]
         public async Task<ActionResult<TodoItem>> PostTodoItem(TodoItem todoItem)
         {
+            // Id is an identity column in SQL Server; ignore any client-supplied value so EF omits it from the INSERT.
+            todoItem.Id = 0;
             _context.TodoItems.Add(todoItem);
             await _context.SaveChangesAsync();
 
