@@ -2,6 +2,6 @@ variables:
   resourceGroupName: 'rg-devops-upskilling-2026'
   appServiceName: 'as-devops-upskilling-qa'
   appServicePlanName: 'as-devops-upskilling-plan-qa'
-  azureLocation: westus2
+  azureLocation: westus3
   appServicePlanSku: F1
   appServiceRuntime: 'DOTNETCORE:10.0'
